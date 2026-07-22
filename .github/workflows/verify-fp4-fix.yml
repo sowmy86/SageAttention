@@ -1,0 +1,72 @@
+name: Verify FP4 SM-count fix (issue 378)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or ref to verify"
+        required: true
+        default: fix/blackwell-fp4-sm-count
+
+jobs:
+  verify:
+    runs-on: [self-hosted, blackwell]
+    steps:
+      - name: Checkout ref under test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: repo
+
+      - name: Checkout CI scripts from main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: ci
+
+      - name: Build patched sageattn3 and benchmark
+        working-directory: repo/sageattention3_blackwell
+        run: |
+          source ~/miniforge3/etc/profile.d/conda.sh
+          conda activate blackwell
+          MAX_JOBS=8 python -m pip install -e . --no-build-isolation -q
+          python "$GITHUB_WORKSPACE/ci/ci/bench_fp4_issue378.py" | tee "$GITHUB_WORKSPACE/after.txt"
+
+      - name: Build baseline (upstream launch.h, hardcoded 170) and benchmark
+        working-directory: repo/sageattention3_blackwell
+        run: |
+          source ~/miniforge3/etc/profile.d/conda.sh
+          conda activate blackwell
+          curl -sL https://raw.githubusercontent.com/thu-ml/SageAttention/main/sageattention3_blackwell/sageattn3/blackwell/launch.h -o sageattn3/blackwell/launch.h
+          MAX_JOBS=8 python -m pip install -e . --no-build-isolation -q
+          python "$GITHUB_WORKSPACE/ci/ci/bench_fp4_issue378.py" | tee "$GITHUB_WORKSPACE/before.txt"
+
+      - name: Compare and assert
+        working-directory: repo
+        run: |
+          python - <<'EOF'
+          import sys
+
+          def parse(path):
+              kernel = e2e = sim = None
+              for line in open(path):
+                  if "cosine sim" in line:
+                      sim = float(line.rstrip().split()[-1])
+                  elif "SA3-FP4 (kernel only)" in line:
+                      kernel = float(line.split()[-3])
+                  elif "SA3-FP4 (end-to-end)" in line:
+                      e2e = float(line.split()[-3])
+              if kernel is None or e2e is None or sim is None:
+                  sys.exit(f"could not parse {path}")
+              return kernel, e2e, sim
+
+          bk, be, bsim = parse("../before.txt")
+          ak, ae, asim = parse("../after.txt")
+          print(f"baseline (hardcoded 170): kernel {bk:.1f} TF, e2e {be:.1f} TF, sim {bsim:.5f}")
+          print(f"patched  (runtime SM)   : kernel {ak:.1f} TF, e2e {ae:.1f} TF, sim {asim:.5f}")
+          speedup = ak / bk
+          print(f"FP4 kernel speedup from fix: {speedup:.2f}x")
+          ok = bsim >= 0.97 and asim >= 0.97 and speedup >= 1.20 and ae > be
+          print("CI RESULT:", "PASS" if ok else "FAIL")
+          sys.exit(0 if ok else 1)
+          EOF
